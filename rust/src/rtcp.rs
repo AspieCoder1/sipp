@@ -12,6 +12,7 @@ pub const SR: u8 = 200;
 pub const RR: u8 = 201;
 pub const SDES: u8 = 202;
 pub const BYE: u8 = 203;
+#[allow(dead_code)] // Named for completeness; parse_one keeps APP as Other.
 pub const APP: u8 = 204;
 
 /// A reception report block (RFC 3550 6.4.1): one source's loss and jitter
@@ -224,7 +225,8 @@ pub fn build_sdes_cname(ssrc: u32, cname: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A BYE for a single source.
+/// A BYE for a single source, for a leg that wants to end its RTCP cleanly.
+#[allow(dead_code)]
 pub fn build_bye(ssrc: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
     header(&mut out, BYE, 1, 4);
@@ -431,6 +433,7 @@ impl Source {
     }
 
     /// The RTP packets that have arrived from this source.
+    #[allow(dead_code)] // Read by report-block consumers; kept for the surface.
     pub fn received(&self) -> u32 {
         self.received
     }

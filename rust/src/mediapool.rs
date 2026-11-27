@@ -248,6 +248,8 @@ impl Received {
     }
 
     /// Interarrival jitter in the stream's timestamp units, and in seconds.
+    /// For a local metrics surface; the emitted RR carries the same number.
+    #[allow(dead_code)]
     pub fn jitter(&self) -> (u32, f64) {
         match &self.source {
             Some(s) => (s.jitter(), s.jitter() as f64 / self.clock_rate.max(1) as f64),
@@ -256,6 +258,7 @@ impl Received {
     }
 
     /// Cumulative packets lost so far (negative if duplicates won).
+    #[allow(dead_code)]
     pub fn cumulative_lost(&self) -> i32 {
         self.source.as_ref().map_or(0, rtcp::Source::cumulative_lost)
     }
@@ -1506,5 +1509,77 @@ mod tests {
         r.count(&other, false);
         assert_eq!(r.dtmf, [(101, b'#'), (101, b'#'), (101, b'5')]);
         assert_eq!((r.packets, r.first_pt), (8, Some(8)));
+    }
+
+    /// A G.711 RTP packet, sequence `seq` and timestamp `ts`, ssrc 0x0a0b0c0d.
+    fn rtp(seq: u16, ts: u32) -> Vec<u8> {
+        let mut p = vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x0b, 0x0c, 0x0d];
+        p[2..4].copy_from_slice(&seq.to_be_bytes());
+        p[4..8].copy_from_slice(&ts.to_be_bytes());
+        p.extend_from_slice(&[0xd5; 160]);
+        p
+    }
+
+    /// A media leg that sends a stream and counts the RTP it receives emits
+    /// an SR whose report block carries the loss it measured, to the peer's
+    /// RTCP port (its RTP port + 1), followed by an SDES CNAME.
+    #[test]
+    fn emits_a_sender_report_with_a_measured_report_block() {
+        let peer_rtcp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_rtcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_rtcp_port = peer_rtcp.local_addr().unwrap().port();
+        let peer_rtp = SocketAddr::from(([127, 0, 0, 1], peer_rtcp_port - 1));
+        let our_rtcp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let codec = media::codec(0, None).unwrap();
+        let stream = Stream::new(vec![0u8; 160], -1, codec, peer_rtp, 0x1122_3344);
+        let received: Arc<[Mutex<Received>; 2]> = Arc::new(Default::default());
+        // Receive five packets with a gap (seq 3 missing) so loss shows.
+        {
+            let mut r = received[0].lock().unwrap();
+            for seq in [1u16, 2, 4, 5, 6] {
+                r.on_rtp_metrics(&rtp(seq, seq as u32 * 160), Instant::now());
+            }
+        }
+        let mut m = Media { rtcp: Some(our_rtcp), stream: Some(Box::new(stream)), received: Some(received), ..Default::default() };
+        m.send_rtcp(0, Instant::now());
+
+        let mut buf = [0u8; 512];
+        let n = peer_rtcp.recv(&mut buf).expect("an RTCP packet at the peer");
+        let parts = rtcp::parse_compound(&buf[..n]);
+        match parts.as_slice() {
+            [rtcp::Packet::SenderReport { ssrc, reports, .. }, rtcp::Packet::SourceDescription { items }] => {
+                assert_eq!(*ssrc, 0x1122_3344);
+                assert_eq!(reports.len(), 1, "a report block about the received source");
+                assert_eq!(reports[0].ssrc, 0x0a0b_0c0d);
+                assert!(reports[0].cumulative_lost >= 1, "the gap is reported as loss");
+                assert_eq!(items[0].1[0], (1u8, RTCP_CNAME.to_vec()));
+            }
+            other => panic!("not SR + SDES: {other:?}"),
+        }
+    }
+
+    /// On an SRTP leg the emitted RTCP is SRTCP: the peer's matching context
+    /// authenticates and decrypts it back to the same compound packet.
+    #[test]
+    fn emits_srtcp_on_an_srtp_leg() {
+        let peer_rtcp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_rtcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_rtcp_port = peer_rtcp.local_addr().unwrap().port();
+        let peer_rtp = SocketAddr::from(([127, 0, 0, 1], peer_rtcp_port - 1));
+        let master = [3u8; 30];
+        let suite = srtp::Suite::AesCm128Sha1_80;
+        let codec = media::codec(0, None).unwrap();
+        let mut stream = Stream::new(vec![0u8; 160], -1, codec, peer_rtp, 0x55);
+        stream.srtcp = srtp::SrtcpContext::new(suite, &master);
+        let mut m = Media { rtcp: Some(UdpSocket::bind("127.0.0.1:0").unwrap()), stream: Some(Box::new(stream)), ..Default::default() };
+        m.send_rtcp(0, Instant::now());
+
+        let mut buf = [0u8; 512];
+        let n = peer_rtcp.recv(&mut buf).expect("an SRTCP packet at the peer");
+        // It is not valid plaintext RTCP as it stands (encrypted + trailer).
+        let peer = srtp::SrtcpContext::new(suite, &master).unwrap();
+        let plain = peer.unprotect(&buf[..n]).expect("authenticates and decrypts");
+        let parts = rtcp::parse_compound(&plain);
+        assert!(matches!(parts.first(), Some(rtcp::Packet::SenderReport { ssrc: 0x55, .. })));
     }
 }

@@ -316,6 +316,7 @@ impl SrtcpContext {
         Some(SrtcpContext { suite, keys: Box::new(derive_srtcp(master)?), index: 0 })
     }
 
+    #[allow(dead_code)] // Part of the context API, used by SRTCP consumers.
     pub fn tag_len(&self) -> usize {
         self.suite.tag_len()
     }
@@ -356,7 +357,9 @@ impl SrtcpContext {
     }
 
     /// SRTCP back to an RTCP compound packet, None if the tag does not
-    /// match or the framing is wrong.
+    /// match or the framing is wrong. The decrypt side of the pair; the
+    /// emit path only protects, so outside tests nothing calls it yet.
+    #[allow(dead_code)]
     pub fn unprotect(&self, srtcp: &[u8]) -> Option<Vec<u8>> {
         let tag_len = self.suite.tag_len();
         // 8-byte header/SSRC + 4-byte index word + tag at least.
