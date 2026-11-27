@@ -13,6 +13,7 @@
 
 use crate::media::{self, counters, rtp_debug, Stream};
 use crate::pcap::Player;
+use crate::rtcp;
 use crate::srtp;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -130,6 +131,21 @@ pub struct Received {
     /// type, and the timestamp of the last, whose repeats are the same.
     pub dtmf: Vec<(u8, u8)>,
     dtmf_timestamp: u32,
+    /// RFC 3550 receiver state for the main source (the first SSRC seen),
+    /// from which jitter and loss come. Its clock rate is that of the
+    /// first packet's payload type. An SRTP header is in clear, so this
+    /// works on encrypted streams too.
+    source: Option<rtcp::Source>,
+    clock_rate: u32,
+    /// When the first RTP packet arrived: the zero of the arrival clock
+    /// that jitter is measured against.
+    epoch: Option<Instant>,
+    /// Compound RTCP packets received on this media's RTCP port.
+    pub rtcp_packets: u64,
+    /// Round-trip time in seconds, from the LSR/DLSR of a report block the
+    /// peer sent about an SR of ours; None until this side sends RTCP and
+    /// the peer reports on it.
+    pub rtt: Option<f64>,
 }
 
 impl Received {
@@ -165,6 +181,80 @@ impl Received {
         }
         self.dtmf.push((pt, b"0123456789*#ABCD"[pkt[start] as usize]));
         self.dtmf_timestamp = timestamp;
+    }
+
+    /// An RTP packet arrived at `now`: fold its sequence and timestamp into
+    /// the source's loss and jitter (RFC 3550 Appendix A). The SSRC and the
+    /// clock rate come from the first packet; a later SSRC change is ignored
+    /// (a test leg carries one stream).
+    fn on_rtp_metrics(&mut self, pkt: &[u8], now: Instant) {
+        if pkt.len() < 12 || pkt[0] >> 6 != 2 {
+            return;
+        }
+        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+        let rtp_ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+        let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        if self.source.is_none() {
+            self.clock_rate = rtcp::clock_rate(pkt[1] & 0x7f);
+            self.source = Some(rtcp::Source::new(ssrc));
+        }
+        let epoch = *self.epoch.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(epoch).as_secs_f64();
+        let arrival = (elapsed * self.clock_rate as f64) as i64 as u32;
+        if let Some(s) = self.source.as_mut() {
+            s.on_rtp(seq, rtp_ts, arrival);
+        }
+    }
+
+    /// A compound RTCP packet arrived at `now`: count it, remember a peer
+    /// SR for the reports we build back, and take a round-trip time from any
+    /// report block that acknowledges an SR of ours (RFC 3550 6.4.1).
+    fn on_rtcp(&mut self, buf: &[u8], now: Instant) {
+        self.rtcp_packets += 1;
+        let now_middle = rtcp::ntp_middle(rtcp::ntp_now());
+        for packet in rtcp::parse_compound(buf) {
+            match packet {
+                rtcp::Packet::SenderReport { info, reports, .. } => {
+                    if let Some(s) = self.source.as_mut() {
+                        s.on_sr(info.ntp, now);
+                    }
+                    self.rtt_from(&reports, now_middle);
+                }
+                rtcp::Packet::ReceiverReport { reports, .. } => self.rtt_from(&reports, now_middle),
+                _ => {}
+            }
+        }
+    }
+
+    /// A round-trip time from the first report block the peer sent about an
+    /// SR of ours (lsr non-zero).
+    fn rtt_from(&mut self, reports: &[rtcp::ReportBlock], now_middle: u32) {
+        for r in reports {
+            if let Some(rtt) = rtcp::round_trip_time(now_middle, r.lsr, r.dlsr) {
+                self.rtt = Some(rtt);
+                break;
+            }
+        }
+    }
+
+    /// Interarrival jitter in the stream's timestamp units, and in seconds.
+    pub fn jitter(&self) -> (u32, f64) {
+        match &self.source {
+            Some(s) => (s.jitter(), s.jitter() as f64 / self.clock_rate.max(1) as f64),
+            None => (0, 0.0),
+        }
+    }
+
+    /// Cumulative packets lost so far (negative if duplicates won).
+    pub fn cumulative_lost(&self) -> i32 {
+        self.source.as_ref().map_or(0, rtcp::Source::cumulative_lost)
+    }
+
+    /// A report block for the source, for an RR/SR this side sends; None
+    /// until an RTP packet has established the source. Advances the loss
+    /// window, so call it once per report.
+    fn report_block(&mut self, now: Instant) -> Option<rtcp::ReportBlock> {
+        self.source.as_mut().map(|s| s.report_block(now))
     }
 }
 
@@ -397,7 +487,7 @@ impl Media {
     fn wants(&self) -> [bool; 2] {
         let reads = self.check.is_some() || self.received.is_some();
         let rtp = self.sock.is_some() && (self.echo.is_some() || (self.stream.is_none() && reads));
-        [rtp, self.rtcp.is_some() && self.active()]
+        [rtp, self.rtcp.is_some() && (self.active() || self.received.is_some())]
     }
 
     /// The poll set follows what the thread waits on; `key` is the
@@ -506,6 +596,7 @@ impl Media {
             first(pkt);
             if let Some(r) = received.as_mut() {
                 r.count(pkt, index == 1);
+                r.on_rtp_metrics(pkt, Instant::now());
             }
             // What comes back while streaming, as rtpstream_abytes_in.
             if streaming && echoing.is_none() {
@@ -547,9 +638,19 @@ impl Media {
         }
     }
 
-    fn drain_rtcp(&self, buf: &mut [u8]) {
-        if let Some(rtcp) = &self.rtcp {
-            let _ = recv_all(rtcp, buf, |_, _| {});
+    /// What came on the RTCP port: parsed for its metrics when a scenario
+    /// counts this media (<rtp_stats>/<rtcp_stats>), else drained so the
+    /// peer's RTCP draws no ICMP port unreachable, as before.
+    fn recv_rtcp(&self, index: usize, buf: &mut [u8]) {
+        let Some(rtcp) = &self.rtcp else { return };
+        match self.received.as_ref() {
+            Some(r) => {
+                let mut received = r[index].lock().unwrap();
+                let _ = recv_all(rtcp, buf, |pkt, _| received.on_rtcp(pkt, Instant::now()));
+            }
+            None => {
+                let _ = recv_all(rtcp, buf, |_, _| {});
+            }
         }
     }
 
@@ -840,7 +941,7 @@ impl TaskState {
     /// check's verdict.
     fn end(mut self, buf: &mut [u8]) {
         for (i, m) in self.media.iter_mut().enumerate().filter(|(_, m)| m.active()) {
-            m.drain_rtcp(buf);
+            m.recv_rtcp(i, buf);
             m.read(buf, i);
         }
         let mask = self.media[0].check_failed(tolerance(0)) | self.media[1].check_failed(tolerance(1));
@@ -1225,7 +1326,7 @@ fn run(rx: Receiver<(u64, Box<Cmd>)>, wake: &sys::Wake, shift: Duration) -> u64 
             let Some(t) = slots.get_mut(slot).and_then(Option::as_mut) else { continue };
             let m = &mut t.media[video];
             if rtcp {
-                m.drain_rtcp(&mut buf);
+                m.recv_rtcp(video, &mut buf);
             } else {
                 m.read(&mut buf, video);
             }

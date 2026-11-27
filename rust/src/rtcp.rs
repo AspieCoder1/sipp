@@ -232,6 +232,20 @@ pub fn build_bye(ssrc: u32) -> Vec<u8> {
     out
 }
 
+/// The RTP clock rate of a payload type, for turning arrival times into
+/// the timestamp units jitter is measured in. The static types SIPp plays,
+/// H.264's 90 kHz, and 8 kHz for anything else (the right guess for the
+/// G.711-family audio a load test usually carries).
+pub fn clock_rate(payload_type: u8) -> u32 {
+    match payload_type {
+        0 | 3 | 4 | 8 | 9 | 15 | 18 => 8000,
+        13 => 8000,
+        26 | 34 => 90000,
+        96..=127 => 8000,
+        _ => 8000,
+    }
+}
+
 /// Seconds between the NTP epoch (1900) and the Unix epoch (1970).
 const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 
