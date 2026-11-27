@@ -556,6 +556,12 @@ impl MediaCrypto {
         Context::new(r.suite, &r.key)
     }
 
+    /// The SRTCP context for the RTCP we send, keyed like tx_context().
+    pub fn srtcp_tx_context(&self) -> Option<SrtcpContext> {
+        let s = self.tx[0].as_ref().filter(|s| s.tag != 0)?;
+        SrtcpContext::new(if s.ue { s.suite.unencrypted() } else { s.suite }, &s.key)
+    }
+
     /// The lines of an SDP of ours, the only ones an answer can take: for
     /// each position, whether it had a tag and the suite of its keyword.
     pub fn sent(&mut self, lines: [(bool, Option<Suite>); 2]) {

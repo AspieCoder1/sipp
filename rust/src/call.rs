@@ -3438,6 +3438,7 @@ impl Call {
                     stream.held = held;
                     // The keys go with the stream: none of it goes out with others.
                     stream.srtp = m.crypto().tx_context();
+                    stream.srtcp = m.crypto().srtcp_tx_context();
                     if media::rtp_debug::on() {
                         stream.rx = m.crypto().rx_context();
                     }

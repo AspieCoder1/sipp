@@ -660,6 +660,9 @@ pub struct Stream {
     pub held: bool,
     /// SRTP for what goes out, when the SDP negotiated it.
     pub srtp: Option<srtp::Context>,
+    /// SRTCP for the RTCP this stream's media thread sends, from the same
+    /// master key as `srtp`; None on a plaintext leg.
+    pub srtcp: Option<srtp::SrtcpContext>,
     /// -rtpcheck_debug: the peer's SRTP, to decrypt what comes back as
     /// SIPp logs it.
     pub rx: Option<srtp::Context>,
@@ -686,9 +689,31 @@ impl Stream {
             paused: false,
             held: false,
             srtp: None,
+            srtcp: None,
             rx: None,
             sent: 0,
             bytes: 0,
+        }
+    }
+
+    /// The source this stream sends RTP with, for the RTCP it reports under.
+    pub fn ssrc(&self) -> u32 {
+        self.ssrc
+    }
+
+    /// Sender info for an SR at `now` (RFC 3550 6.4.1): the wallclock as an
+    /// NTP timestamp paired with the RTP timestamp of the same instant, and
+    /// the packets and payload octets sent so far. The RTP timestamp uses
+    /// the same thread-clock mapping the stream stamps packets with.
+    pub fn sender_info(&self, now: Instant) -> crate::rtcp::SenderInfo {
+        let interval = self.codec.interval.as_nanos() as u64;
+        let clock = now.saturating_duration_since(crate::call::epoch()) + self.phase;
+        let time = if interval == 0 { self.time } else { clock.as_nanos() as u64 / interval };
+        crate::rtcp::SenderInfo {
+            ntp: crate::rtcp::ntp_now(),
+            rtp_ts: time.wrapping_mul(u64::from(self.codec.ticks)) as u32,
+            packet_count: self.sent as u32,
+            octet_count: (self.sent * self.codec.bytes as u64) as u32,
         }
     }
 

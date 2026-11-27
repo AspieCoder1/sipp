@@ -69,6 +69,16 @@ const GATHER: Duration = Duration::from_millis(1);
 /// SIPp's playback thread sleeps for at most this long.
 const IDLE_PASS: Duration = Duration::from_millis(100);
 
+/// How often a media leg sends an RTCP report. A fixed interval, not the
+/// randomised RFC 3550 timer: a test tool's few legs do not need the
+/// bandwidth control, and a steady 5 s keeps an observer (rtpengine/Homer)
+/// fed with fresh QoS.
+const RTCP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The CNAME this tool reports under; its value only has to be stable for
+/// the length of a call (RFC 3550 6.5.1).
+const RTCP_CNAME: &[u8] = b"sipp-rs";
+
 /// The engine's side of a thread.
 struct Worker {
     /// Boxed: the channel's blocks hold 31 of what it sends, and a Cmd is
@@ -472,6 +482,12 @@ struct Media {
     received: Option<Arc<[Mutex<Received>; 2]>>,
     /// -rtpcheck_debug's view of the RTP check.
     trace: Option<Box<Trace>>,
+    /// When the next periodic RTCP report is due; None until a stream or
+    /// counted media arms it.
+    rtcp_next: Option<Instant>,
+    /// Where RTP last came from, the RTCP destination for a leg that only
+    /// receives (a sending leg uses its stream's remote).
+    last_rtp_from: Option<SocketAddr>,
 }
 
 impl Media {
@@ -592,8 +608,10 @@ impl Media {
         let Some(sock) = &self.sock else { return };
         let (streaming, echoes, echoing, check) = (self.stream.is_some(), self.echo.is_some(), &mut self.echo, &mut self.check);
         let mut received = self.received.as_ref().map(|r| r[index].lock().unwrap());
+        let last_from = &mut self.last_rtp_from;
         let mut each = |pkt: &[u8], from| {
             first(pkt);
+            *last_from = Some(from);
             if let Some(r) = received.as_mut() {
                 r.count(pkt, index == 1);
                 r.on_rtp_metrics(pkt, Instant::now());
@@ -652,6 +670,56 @@ impl Media {
                 let _ = recv_all(rtcp, buf, |_, _| {});
             }
         }
+    }
+
+    /// Arm, fire and reschedule the periodic RTCP report (RFC 3550 6.4):
+    /// an SR when this leg sends media, else an RR, each carrying a report
+    /// block about what it receives, and SRTCP-wrapped on an SRTP leg.
+    /// Returns when the next report is due, for the thread's next wakeup.
+    fn service_rtcp(&mut self, index: usize, now: Instant) -> Option<Instant> {
+        // Only a leg that sends or counts media reports; a bare echo or a
+        // held stream with nowhere to send to does not.
+        if self.rtcp.is_none() || (self.stream.is_none() && self.received.is_none()) {
+            self.rtcp_next = None;
+            return None;
+        }
+        let due = *self.rtcp_next.get_or_insert(now + RTCP_INTERVAL);
+        if due <= now {
+            self.send_rtcp(index, now);
+            self.rtcp_next = Some(now + RTCP_INTERVAL);
+        }
+        self.rtcp_next
+    }
+
+    /// Build this leg's RTCP compound packet and send it to the peer's RTCP
+    /// port. The report block comes from the received-RTP metrics, so an
+    /// RR/SR here is exactly the loss and jitter this side has measured.
+    fn send_rtcp(&mut self, index: usize, now: Instant) {
+        let Some(rtcp) = self.rtcp.as_ref() else { return };
+        // The peer's RTCP port: its RTP port + 1 (the stream's remote, or
+        // where RTP last came from for a receive-only leg).
+        let peer = self.stream.as_ref().map(|s| s.remote).or(self.last_rtp_from);
+        let Some(peer) = peer else { return };
+        let dest = SocketAddr::new(peer.ip(), peer.port().wrapping_add(1));
+        let ssrc = self.stream.as_ref().map_or_else(|| self.report_ssrc(), |s| s.ssrc());
+        let report = self.received.as_ref().and_then(|r| r[index].lock().unwrap().report_block(now));
+        let blocks = report.as_slice();
+        let mut compound = match self.stream.as_ref() {
+            Some(s) => rtcp::build_sr(ssrc, &s.sender_info(now), blocks),
+            None => rtcp::build_rr(ssrc, blocks),
+        };
+        compound.extend_from_slice(&rtcp::build_sdes_cname(ssrc, RTCP_CNAME));
+        let bytes = match self.stream.as_mut().and_then(|s| s.srtcp.as_mut()) {
+            Some(ctx) => ctx.protect(&compound).unwrap_or(compound),
+            None => compound,
+        };
+        let _ = rtcp.send_to(&bytes, dest);
+    }
+
+    /// An SSRC for a receive-only leg's RR, from the RTCP socket's local
+    /// port so it is stable for the call and distinct between legs.
+    fn report_ssrc(&self) -> u32 {
+        self.rtcp.as_ref().and_then(|s| s.local_addr().ok()).map_or(0, |a| 0x5119_0000 | a.port() as u32)
     }
 
     /// The packets the stream playing sent, if it is a pattern's.
@@ -924,6 +992,7 @@ impl TaskState {
         };
         for (i, m) in self.media.iter_mut().enumerate() {
             due(m.send_due(now, i, buf));
+            due(m.service_rtcp(i, now));
         }
         for p in &mut self.playback {
             if let Some(player) = p.as_mut() {
