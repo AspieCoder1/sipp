@@ -700,7 +700,12 @@ impl Media {
     fn send_rtcp(&mut self, index: usize, now: Instant) {
         let Some(rtcp) = self.rtcp.as_ref() else { return };
         // The peer's RTCP port: its RTP port + 1 (the stream's remote, or
-        // where RTP last came from for a receive-only leg).
+        // where RTP last came from for a receive-only leg). A held stream
+        // has no address to send to: skip it rather than report to a stale
+        // peer.
+        if self.stream.as_ref().is_some_and(|s| s.held) {
+            return;
+        }
         let peer = self.stream.as_ref().map(|s| s.remote).or(self.last_rtp_from);
         let Some(peer) = peer else { return };
         let dest = SocketAddr::new(peer.ip(), peer.port().wrapping_add(1));
