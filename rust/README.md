@@ -137,8 +137,20 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
     the peer's SDP address: PCMU, PCMA, G722 or G729, one packet every
     20 ms, from a per-call port allocated from `-min_rtp_port` as SIPp does
     and shown in `[rtpstream_audio_port]`. The port after it is bound
-    too, as in SIPp, so that the peer's RTCP draws no ICMP; like SIPp, no
-    RTCP (or SRTCP) is sent or read, and a file always plays as audio;
+    too, as in SIPp, so that the peer's RTCP draws no ICMP; a file always
+    plays as audio;
+  - **RTCP (PolyAI extension):** a media leg that sends or counts RTP now
+    emits an RTCP report to the peer's RTCP port every 5 s — an SR (with
+    NTP/RTP timestamps and packet/octet counts) when it sends media, else
+    an RR, each with a reception report block whose loss and interarrival
+    jitter are computed from the RTP it receives (RFC 3550 Appendix A),
+    plus an SDES CNAME. On an SRTP leg the report is SRTCP-protected
+    (RFC 3711 3.4) with a context keyed from the same master as the RTP
+    direction, so an observer such as rtpengine accepts it and can export
+    media-quality QoS (to Homer, in PolyAI's setup). Inbound RTCP is also
+    parsed (SR/RR/SDES/BYE) rather than only drained — used today to seed
+    the LSR/DLSR a round-trip time would come from; surfacing those metrics
+    into scenario variables is not wired yet;
   - `rtp_stream="apattern|vpattern,N,payload,codec"`: a constant payload
     on audio or video (H264 every 160 ms), checked against what the peer
     echoes back; a pattern that never comes back ends the run with
