@@ -34,6 +34,7 @@ mod lua;
 mod plugin;
 mod posix;
 mod raw;
+mod rtcp;
 mod scenario;
 mod screen;
 mod sip;
