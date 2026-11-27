@@ -132,8 +132,21 @@ struct Keys {
 }
 
 /// `master` is the key and its salt, whose length (16, 24 or 32 bytes)
-/// picks the AES, as in SIPp; None for any other.
+/// picks the AES, as in SIPp; None for any other. The SRTP session keys
+/// (RFC 3711 labels 0, 1, 2).
 fn derive(master: &[u8]) -> Option<Keys> {
+    derive_labels(master, 0, 1, 2)
+}
+
+/// The SRTCP session keys (RFC 3711 4.3.2 labels 3, 4, 5), the same master
+/// as the SRTP ones but a separate cipher, salt and MAC.
+fn derive_srtcp(master: &[u8]) -> Option<Keys> {
+    derive_labels(master, 3, 4, 5)
+}
+
+/// Session keys from a master key and salt under the three key-derivation
+/// labels (encryption, authentication, salt).
+fn derive_labels(master: &[u8], enc: u8, auth: u8, salt: u8) -> Option<Keys> {
     let key_len = master.len().checked_sub(SALT_LEN)?;
     let master_key = Aes::new(&master[..key_len])?;
     let master_salt = &master[key_len..];
@@ -147,10 +160,25 @@ fn derive(master: &[u8]) -> Option<Keys> {
         out
     };
     Some(Keys {
-        cipher: Aes::new(&prf(0, key_len))?,
-        salt: prf(2, 14).try_into().unwrap(),
-        mac: <Hmac<Sha1> as Mac>::new_from_slice(&prf(1, 20)).expect("any key length"),
+        cipher: Aes::new(&prf(enc, key_len))?,
+        salt: prf(salt, 14).try_into().unwrap(),
+        mac: <Hmac<Sha1> as Mac>::new_from_slice(&prf(auth, 20)).expect("any key length"),
     })
+}
+
+/// The AES-CM counter IV of RFC 3711 4.1.1, shared by SRTP and SRTCP:
+/// IV = (salt << 16) XOR (ssrc << 64) XOR (index << 16). For SRTP `index`
+/// is the 48-bit packet index; for SRTCP it is the 31-bit SRTCP index.
+fn counter_iv(salt: &[u8; 14], ssrc: [u8; 4], index: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[..14].copy_from_slice(salt);
+    for (i, b) in ssrc.iter().enumerate() {
+        iv[4 + i] ^= b;
+    }
+    for (i, b) in index.to_be_bytes()[2..].iter().enumerate() {
+        iv[8 + i] ^= b;
+    }
+    iv
 }
 
 /// One direction of an SRTP stream: its keys and rollover counter.
@@ -187,15 +215,7 @@ impl Context {
     }
 
     fn iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 16] {
-        let mut iv = [0u8; 16];
-        iv[..14].copy_from_slice(&self.keys.salt);
-        for (i, b) in ssrc.iter().enumerate() {
-            iv[4 + i] ^= b;
-        }
-        for (i, b) in index.to_be_bytes()[2..].iter().enumerate() {
-            iv[8 + i] ^= b;
-        }
-        iv
+        counter_iv(&self.keys.salt, ssrc, index)
     }
 
     /// The whole HMAC-SHA1, of which the suite's tag is the start.
@@ -271,6 +291,92 @@ impl Context {
             aes_cm(&self.keys.cipher, iv, &mut out[hdr..]);
         }
         true
+    }
+}
+
+/// One direction of an SRTCP stream (RFC 3711 3.4): the SRTCP session keys
+/// and a 31-bit index that counts the packets this side has protected.
+/// Separate from Context because SRTCP keys use their own derivation labels
+/// and SRTCP frames and authenticates a packet differently from SRTP.
+pub struct SrtcpContext {
+    suite: Suite,
+    keys: Box<Keys>,
+    /// The next SRTCP index to send; it must never repeat for a key.
+    index: u32,
+}
+
+/// The high bit of the SRTCP index word: set when the packet is encrypted.
+const SRTCP_E_FLAG: u32 = 0x8000_0000;
+const SRTCP_INDEX_MASK: u32 = 0x7fff_ffff;
+
+impl SrtcpContext {
+    /// `master` is the key and salt of the SRTP line, the same one the RTP
+    /// direction uses; None for a key the suite cannot take.
+    pub fn new(suite: Suite, master: &[u8]) -> Option<SrtcpContext> {
+        Some(SrtcpContext { suite, keys: Box::new(derive_srtcp(master)?), index: 0 })
+    }
+
+    pub fn tag_len(&self) -> usize {
+        self.suite.tag_len()
+    }
+
+    /// The SRTCP authentication tag: HMAC-SHA1 over the whole protected
+    /// packet including the E-flag and index word, with no ROC appended
+    /// (RFC 3711 4.2, unlike SRTP).
+    fn tag(&self, protected: &[u8]) -> [u8; 20] {
+        let mut mac = self.keys.mac.clone();
+        mac.update(protected);
+        let mut tag = [0; 20];
+        tag.copy_from_slice(&mac.finalize().into_bytes());
+        tag
+    }
+
+    /// An RTCP compound packet to SRTCP: the body after the first 8 bytes
+    /// (header and sender SSRC) encrypted, then the E-flag and SRTCP index,
+    /// then the tag. None if the packet is too short to be RTCP.
+    pub fn protect(&mut self, rtcp: &[u8]) -> Option<Vec<u8>> {
+        if rtcp.len() < 8 {
+            return None;
+        }
+        self.index = self.index.wrapping_add(1) & SRTCP_INDEX_MASK;
+        let index = self.index;
+        let ssrc: [u8; 4] = rtcp[4..8].try_into().ok()?;
+        let mut out = rtcp.to_vec();
+        let e = if self.suite.encrypts() {
+            let iv = counter_iv(&self.keys.salt, ssrc, index as u64);
+            aes_cm(&self.keys.cipher, iv, &mut out[8..]);
+            SRTCP_E_FLAG
+        } else {
+            0
+        };
+        out.extend_from_slice(&(e | index).to_be_bytes());
+        let tag = self.tag(&out);
+        out.extend_from_slice(&tag[..self.suite.tag_len()]);
+        Some(out)
+    }
+
+    /// SRTCP back to an RTCP compound packet, None if the tag does not
+    /// match or the framing is wrong.
+    pub fn unprotect(&self, srtcp: &[u8]) -> Option<Vec<u8>> {
+        let tag_len = self.suite.tag_len();
+        // 8-byte header/SSRC + 4-byte index word + tag at least.
+        if srtcp.len() < 8 + 4 + tag_len {
+            return None;
+        }
+        let (body, tag) = srtcp.split_at(srtcp.len() - tag_len);
+        if self.tag(body)[..tag_len] != *tag {
+            return None;
+        }
+        let index_word = u32::from_be_bytes(body[body.len() - 4..].try_into().ok()?);
+        let encrypted = index_word & SRTCP_E_FLAG != 0;
+        let index = index_word & SRTCP_INDEX_MASK;
+        let ssrc: [u8; 4] = body[4..8].try_into().ok()?;
+        let mut out = body[..body.len() - 4].to_vec();
+        if encrypted && self.suite.encrypts() {
+            let iv = counter_iv(&self.keys.salt, ssrc, index as u64);
+            aes_cm(&self.keys.cipher, iv, &mut out[8..]);
+        }
+        Some(out)
     }
 }
 
@@ -722,6 +828,64 @@ mod tests {
                 assert_eq!(rx.unprotect(&srtp).as_deref(), Some(&rtp[..]), "{suite:?} seq {seq}");
             }
         }
+    }
+
+    #[test]
+    fn srtcp_protect_unprotect_round_trip_and_tamper() {
+        let master = [9u8; 30];
+        // A plausible compound RR: header + reporter SSRC + one report block.
+        let rr = crate::rtcp::build_rr(0x1234_5678, &[crate::rtcp::ReportBlock {
+            ssrc: 0xabcd_ef01,
+            fraction_lost: 3,
+            cumulative_lost: 7,
+            highest_seq: 0x0001_0002,
+            jitter: 42,
+            lsr: 0x1111_2222,
+            dlsr: 0x0000_4000,
+        }]);
+        for suite in [Suite::AesCm128Sha1_80, Suite::AesCm128Sha1_32, Suite::AesCm256Sha1_80, Suite::NullSha1_80, Suite::NullSha1_32] {
+            let (mut tx, rx) = (SrtcpContext::new(suite, &master).unwrap(), SrtcpContext::new(suite, &master).unwrap());
+            let srtcp = tx.protect(&rr).unwrap();
+            // 4-byte E/index word + the tag are appended; the first 8 bytes
+            // (header + sender SSRC) are never encrypted.
+            assert_eq!(srtcp.len(), rr.len() + 4 + suite.tag_len(), "{suite:?}");
+            assert_eq!(&srtcp[..8], &rr[..8], "{suite:?}");
+            assert_eq!(srtcp[8..rr.len()] != rr[8..], suite.encrypts(), "{suite:?}");
+            // The E-flag matches whether the suite encrypts.
+            let index_word = u32::from_be_bytes(srtcp[rr.len()..rr.len() + 4].try_into().unwrap());
+            assert_eq!(index_word & SRTCP_E_FLAG != 0, suite.encrypts(), "{suite:?}");
+            assert_eq!(index_word & SRTCP_INDEX_MASK, 1, "{suite:?}");
+            assert_eq!(rx.unprotect(&srtcp).as_deref(), Some(&rr[..]), "{suite:?}");
+            let mut bad = srtcp.clone();
+            bad[10] ^= 1;
+            assert_eq!(rx.unprotect(&bad), None, "{suite:?}");
+        }
+    }
+
+    #[test]
+    fn srtcp_index_increments_and_srtp_keys_differ() {
+        let master = [5u8; 30];
+        let mut tx = SrtcpContext::new(Suite::AesCm128Sha1_80, &master).unwrap();
+        // A report block so there are encrypted bytes past the 8-byte header.
+        let rr = crate::rtcp::build_rr(1, &[crate::rtcp::ReportBlock {
+            ssrc: 2,
+            fraction_lost: 0,
+            cumulative_lost: 0,
+            highest_seq: 5,
+            jitter: 1,
+            lsr: 0,
+            dlsr: 0,
+        }]);
+        let first = tx.protect(&rr).unwrap();
+        let second = tx.protect(&rr).unwrap();
+        let idx = |p: &[u8]| u32::from_be_bytes(p[rr.len()..rr.len() + 4].try_into().unwrap()) & SRTCP_INDEX_MASK;
+        assert_eq!(idx(&first), 1);
+        assert_eq!(idx(&second), 2);
+        // SRTCP keys (labels 3/4/5) must not equal SRTP keys (0/1/2): the
+        // same packet protected each way differs in its ciphertext.
+        let mut srtp = Context::new(Suite::AesCm128Sha1_80, &master).unwrap();
+        let as_rtp = srtp.protect(&rr).unwrap();
+        assert_ne!(as_rtp[8..rr.len()], first[8..rr.len()]);
     }
 
     /// Each suite's new key on our a=crypto line, as the peer reads it,
