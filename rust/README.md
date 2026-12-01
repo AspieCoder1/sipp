@@ -139,7 +139,7 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
     and shown in `[rtpstream_audio_port]`. The port after it is bound
     too, as in SIPp, so that the peer's RTCP draws no ICMP; a file always
     plays as audio;
-  - **RTCP (PolyAI extension):** a media leg that sends or counts RTP now
+  - **RTCP:** with `-rtcp`, a media leg that sends or counts RTP
     emits an RTCP report to the peer's RTCP port every 5 s — an SR (with
     NTP/RTP timestamps and packet/octet counts) when it sends media, else
     an RR, each with a reception report block whose loss and interarrival
@@ -150,7 +150,8 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
     media-quality QoS (to Homer, in PolyAI's setup). Inbound RTCP is also
     parsed (SR/RR/SDES/BYE) rather than only drained — used today to seed
     the LSR/DLSR a round-trip time would come from; surfacing those metrics
-    into scenario variables is not wired yet;
+    into scenario variables is not wired yet. Without `-rtcp`, as in SIPp,
+    no RTCP is sent and what arrives is only drained;
   - `rtp_stream="apattern|vpattern,N,payload,codec"`: a constant payload
     on audio or video (H264 every 160 ms), checked against what the peer
     echoes back; a pattern that never comes back ends the run with

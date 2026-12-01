@@ -890,6 +890,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
             "-mp" | "-min_rtp_port" => min_rtp_port = num(arg, val()?)?,
             "-max_rtp_port" => max_rtp_port = num(arg, val()?)?,
             "-rtp_echo" => rtp_echo = true,
+            "-rtcp" => mediapool::EMIT_RTCP.store(true, Ordering::Relaxed),
             "-m" => max_calls = Some(num(arg, val()?)?),
             "-m_csv" => max_calls_csv = true,
             "-r" => {

@@ -79,6 +79,10 @@ const RTCP_INTERVAL: Duration = Duration::from_secs(5);
 /// the length of a call (RFC 3550 6.5.1).
 const RTCP_CNAME: &[u8] = b"sipp-rs";
 
+/// -rtcp: the media legs send periodic RTCP reports. Off, the RTCP port is
+/// only drained, as SIPp does.
+pub static EMIT_RTCP: AtomicBool = AtomicBool::new(false);
+
 /// The engine's side of a thread.
 struct Worker {
     /// Boxed: the channel's blocks hold 31 of what it sends, and a Cmd is
@@ -506,7 +510,8 @@ impl Media {
     fn wants(&self) -> [bool; 2] {
         let reads = self.check.is_some() || self.received.is_some();
         let rtp = self.sock.is_some() && (self.echo.is_some() || (self.stream.is_none() && reads));
-        [rtp, self.rtcp.is_some() && (self.active() || self.received.is_some())]
+        let reports = EMIT_RTCP.load(Relaxed) && self.received.is_some();
+        [rtp, self.rtcp.is_some() && (self.active() || reports)]
     }
 
     /// The poll set follows what the thread waits on; `key` is the
@@ -682,7 +687,7 @@ impl Media {
     fn service_rtcp(&mut self, index: usize, now: Instant) -> Option<Instant> {
         // Only a leg that sends or counts media reports; a bare echo or a
         // held stream with nowhere to send to does not.
-        if self.rtcp.is_none() || (self.stream.is_none() && self.received.is_none()) {
+        if !EMIT_RTCP.load(Relaxed) || self.rtcp.is_none() || (self.stream.is_none() && self.received.is_none()) {
             self.rtcp_next = None;
             return None;
         }
@@ -1586,5 +1591,16 @@ mod tests {
         let plain = peer.unprotect(&buf[..n]).expect("authenticates and decrypts");
         let parts = rtcp::parse_compound(&plain);
         assert!(matches!(parts.first(), Some(rtcp::Packet::SenderReport { ssrc: 0x55, .. })));
+    }
+
+    /// Without -rtcp a sending leg schedules no report, as in SIPp.
+    #[test]
+    fn sends_no_rtcp_without_the_option() {
+        assert!(!EMIT_RTCP.load(Relaxed));
+        let peer_rtp = SocketAddr::from(([127, 0, 0, 1], 9));
+        let stream = Stream::new(vec![0u8; 160], -1, media::codec(0, None).unwrap(), peer_rtp, 0x55);
+        let mut m = Media { rtcp: Some(UdpSocket::bind("127.0.0.1:0").unwrap()), stream: Some(Box::new(stream)), ..Default::default() };
+        assert_eq!(m.service_rtcp(0, Instant::now()), None);
+        assert_eq!(m.rtcp_next, None);
     }
 }

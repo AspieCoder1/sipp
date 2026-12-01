@@ -201,6 +201,9 @@ pub static OPTIONS: &[Opt] = &[
     Opt("rtp_payload", Args(1), &["RTP default payload type."]),
     Opt("rtp_threadtasks", Args(1), &["RTP number of playback tasks (calls) per thread (default: 50)."]),
     Opt("rtp_buffsize", Args(1), &["Set the rtp socket send/receive buffer size."]),
+    Opt("rtcp", Args(0), &[
+        "Send an RTCP report every 5 s on each media leg that sends or counts RTP: an SR when it sends, else an RR, with the loss and jitter it measured, SRTCP-protected on an SRTP leg.",
+    ]),
     Opt("rtpcheck_debug", Args(0), &["Write RTP check debug information to file"]),
     Opt("srtpcheck_debug", Args(0), &["Write SRTP check debug information to file"]),
     Opt("audiotolerance", Args(1), &["Audio error tolerance for RTP checks (0.0-1.0) -- default: 1.0"]),
