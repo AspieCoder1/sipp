@@ -57,6 +57,9 @@ pub enum Cmd {
     /// A scenario has <rtp_stats> or <rtp_dtmf>: what comes on the audio
     /// and video RTP sockets is counted there, from the first packet.
     Count(Arc<[Mutex<Received>; 2]>),
+    /// The SRTCP for the RTCP an audio or video leg sends, keyed like its
+    /// outgoing SRTP; None on a plaintext leg.
+    Srtcp { video: bool, ctx: Option<srtp::SrtcpContext> },
     /// The call ended: its RTP check, and its sockets closed.
     End,
     Exit,
@@ -82,6 +85,10 @@ const RTCP_CNAME: &[u8] = b"sipp-rs";
 /// -rtcp: the media legs send periodic RTCP reports. Off, the RTCP port is
 /// only drained, as SIPp does.
 pub static EMIT_RTCP: AtomicBool = AtomicBool::new(false);
+
+pub fn emits_rtcp() -> bool {
+    EMIT_RTCP.load(Relaxed)
+}
 
 /// The engine's side of a thread.
 struct Worker {
@@ -495,6 +502,9 @@ struct Media {
     /// Where RTP last came from, the RTCP destination for a leg that only
     /// receives (a sending leg uses its stream's remote).
     last_rtp_from: Option<SocketAddr>,
+    /// The leg's SRTCP, whether or not it has a stream: kept across streams
+    /// so that its index never repeats for a key.
+    srtcp: Option<srtp::SrtcpContext>,
 }
 
 impl Media {
@@ -510,7 +520,7 @@ impl Media {
     fn wants(&self) -> [bool; 2] {
         let reads = self.check.is_some() || self.received.is_some();
         let rtp = self.sock.is_some() && (self.echo.is_some() || (self.stream.is_none() && reads));
-        let reports = EMIT_RTCP.load(Relaxed) && self.received.is_some();
+        let reports = emits_rtcp() && self.received.is_some();
         [rtp, self.rtcp.is_some() && (self.active() || reports)]
     }
 
@@ -687,7 +697,7 @@ impl Media {
     fn service_rtcp(&mut self, index: usize, now: Instant) -> Option<Instant> {
         // Only a leg that sends or counts media reports; a bare echo or a
         // held stream with nowhere to send to does not.
-        if !EMIT_RTCP.load(Relaxed) || self.rtcp.is_none() || (self.stream.is_none() && self.received.is_none()) {
+        if !emits_rtcp() || self.rtcp.is_none() || (self.stream.is_none() && self.received.is_none()) {
             self.rtcp_next = None;
             return None;
         }
@@ -722,8 +732,12 @@ impl Media {
             None => rtcp::build_rr(ssrc, blocks),
         };
         compound.extend_from_slice(&rtcp::build_sdes_cname(ssrc, RTCP_CNAME));
-        let bytes = match self.stream.as_mut().and_then(|s| s.srtcp.as_mut()) {
-            Some(ctx) => ctx.protect(&compound).unwrap_or(compound),
+        // An SRTP leg's RTCP goes out protected or not at all.
+        let bytes = match self.srtcp.as_mut() {
+            Some(ctx) => match ctx.protect(&compound) {
+                Some(b) => b,
+                None => return,
+            },
             None => compound,
         };
         let _ = rtcp.send_to(&bytes, dest);
@@ -982,6 +996,14 @@ impl TaskState {
             Cmd::Count(received) => {
                 for m in &mut self.media {
                     m.received = Some(received.clone());
+                }
+            }
+            Cmd::Srtcp { video, ctx } => {
+                let m = &mut self.media[video as usize];
+                // The same key again (a new stream, a re-INVITE) keeps the
+                // context, and with it the SRTCP index.
+                if !matches!((&m.srtcp, &ctx), (Some(old), Some(new)) if old.same_key(new)) {
+                    m.srtcp = ctx;
                 }
             }
             Cmd::End | Cmd::Exit => {}
@@ -1580,8 +1602,8 @@ mod tests {
         let suite = srtp::Suite::AesCm128Sha1_80;
         let codec = media::codec(0, None).unwrap();
         let mut stream = Stream::new(vec![0u8; 160], -1, codec, peer_rtp, 0x55);
-        stream.srtcp = srtp::SrtcpContext::new(suite, &master);
-        let mut m = Media { rtcp: Some(UdpSocket::bind("127.0.0.1:0").unwrap()), stream: Some(Box::new(stream)), ..Default::default() };
+        let srtcp = srtp::SrtcpContext::new(suite, &master);
+        let mut m = Media { rtcp: Some(UdpSocket::bind("127.0.0.1:0").unwrap()), stream: Some(Box::new(stream)), srtcp, ..Default::default() };
         m.send_rtcp(0, Instant::now());
 
         let mut buf = [0u8; 512];
@@ -1591,6 +1613,31 @@ mod tests {
         let plain = peer.unprotect(&buf[..n]).expect("authenticates and decrypts");
         let parts = rtcp::parse_compound(&plain);
         assert!(matches!(parts.first(), Some(rtcp::Packet::SenderReport { ssrc: 0x55, .. })));
+    }
+
+    /// A leg that only receives still protects its RR on an SRTP call:
+    /// the SRTCP is the leg's, not its stream's.
+    #[test]
+    fn a_receive_only_srtp_leg_sends_srtcp() {
+        let peer_rtcp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_rtcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_rtp = SocketAddr::from(([127, 0, 0, 1], peer_rtcp.local_addr().unwrap().port() - 1));
+        let (suite, master) = (srtp::Suite::AesCm128Sha1_80, [5u8; 30]);
+        let received: Arc<[Mutex<Received>; 2]> = Arc::new(Default::default());
+        received[0].lock().unwrap().on_rtp_metrics(&rtp(1, 160), Instant::now());
+        let mut m = Media {
+            rtcp: Some(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            received: Some(received),
+            last_rtp_from: Some(peer_rtp),
+            srtcp: srtp::SrtcpContext::new(suite, &master),
+            ..Default::default()
+        };
+        m.send_rtcp(0, Instant::now());
+
+        let mut buf = [0u8; 512];
+        let n = peer_rtcp.recv(&mut buf).expect("an SRTCP packet at the peer");
+        let plain = srtp::SrtcpContext::new(suite, &master).unwrap().unprotect(&buf[..n]).expect("authenticates and decrypts");
+        assert!(matches!(rtcp::parse_compound(&plain).first(), Some(rtcp::Packet::ReceiverReport { .. })));
     }
 
     /// Without -rtcp a sending leg schedules no report, as in SIPp.

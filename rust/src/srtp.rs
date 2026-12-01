@@ -301,6 +301,8 @@ impl Context {
 pub struct SrtcpContext {
     suite: Suite,
     keys: Box<Keys>,
+    /// The key and salt it was derived from, to tell a rekey from the same key.
+    master: Box<[u8]>,
     /// The next SRTCP index to send; it must never repeat for a key.
     index: u32,
 }
@@ -313,7 +315,12 @@ impl SrtcpContext {
     /// `master` is the key and salt of the SRTP line, the same one the RTP
     /// direction uses; None for a key the suite cannot take.
     pub fn new(suite: Suite, master: &[u8]) -> Option<SrtcpContext> {
-        Some(SrtcpContext { suite, keys: Box::new(derive_srtcp(master)?), index: 0 })
+        Some(SrtcpContext { suite, keys: Box::new(derive_srtcp(master)?), master: master.into(), index: 0 })
+    }
+
+    /// Whether `other` protects with the same suite and master key.
+    pub fn same_key(&self, other: &SrtcpContext) -> bool {
+        self.suite == other.suite && self.master == other.master
     }
 
     #[allow(dead_code)] // Part of the context API, used by SRTCP consumers.
@@ -1184,5 +1191,13 @@ mod tests {
             assert!(warnings.is_empty());
             assert_eq!((m.rx.clone(), m.tx[0].as_ref().map(|s| s.tag)), ([RxSlot::default(), RxSlot::default()], Some(1)));
         }
+    }
+
+    #[test]
+    fn srtcp_same_key_tells_a_rekey() {
+        let a = SrtcpContext::new(Suite::AesCm128Sha1_80, &[1u8; 30]).unwrap();
+        assert!(a.same_key(&SrtcpContext::new(Suite::AesCm128Sha1_80, &[1u8; 30]).unwrap()));
+        assert!(!a.same_key(&SrtcpContext::new(Suite::AesCm128Sha1_80, &[2u8; 30]).unwrap()));
+        assert!(!a.same_key(&SrtcpContext::new(Suite::AesCm128Sha1_32, &[1u8; 30]).unwrap()));
     }
 }

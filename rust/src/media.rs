@@ -660,9 +660,6 @@ pub struct Stream {
     pub held: bool,
     /// SRTP for what goes out, when the SDP negotiated it.
     pub srtp: Option<srtp::Context>,
-    /// SRTCP for the RTCP this stream's media thread sends, from the same
-    /// master key as `srtp`; None on a plaintext leg.
-    pub srtcp: Option<srtp::SrtcpContext>,
     /// -rtpcheck_debug: the peer's SRTP, to decrypt what comes back as
     /// SIPp logs it.
     pub rx: Option<srtp::Context>,
@@ -689,7 +686,6 @@ impl Stream {
             paused: false,
             held: false,
             srtp: None,
-            srtcp: None,
             rx: None,
             sent: 0,
             bytes: 0,

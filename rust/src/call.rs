@@ -1119,7 +1119,20 @@ impl Call {
                 }
             }
         }
+        self.update_srtcp();
         warnings
+    }
+
+    /// Our SRTP keys as the last SDP settled them, to the media thread for
+    /// the RTCP each leg sends, a receive-only one included.
+    fn update_srtcp(&self) {
+        if !mediapool::emits_rtcp() {
+            return;
+        }
+        for video in [false, true] {
+            let ctx = self.media[video as usize].crypto().srtcp_tx_context();
+            self.media_update(mediapool::Cmd::Srtcp { video, ctx });
+        }
     }
 
     /// The peer's SDP: where its media go, its crypto lines, and the answer
@@ -1218,6 +1231,7 @@ impl Call {
                         }
                     }
                 }
+                self.update_srtcp();
             }
             self.sdp = match self.sdp {
                 SdpState::None | SdpState::Completed => SdpState::OfferReceived,
@@ -3438,7 +3452,6 @@ impl Call {
                     stream.held = held;
                     // The keys go with the stream: none of it goes out with others.
                     stream.srtp = m.crypto().tx_context();
-                    stream.srtcp = m.crypto().srtcp_tx_context();
                     if media::rtp_debug::on() {
                         stream.rx = m.crypto().rx_context();
                     }
@@ -3449,6 +3462,10 @@ impl Call {
                         }
                         StreamSource::File(_) => None,
                     };
+                    let srtcp = if mediapool::emits_rtcp() { Some(m.crypto().srtcp_tx_context()) } else { None };
+                    if let Some(ctx) = srtcp {
+                        self.media_cmd(mediapool::Cmd::Srtcp { video: *video, ctx });
+                    }
                     self.media_cmd(mediapool::Cmd::Stream { video: *video, stream, check, end: None });
                 }
             }
