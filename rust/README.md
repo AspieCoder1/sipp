@@ -147,7 +147,7 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
     plus an SDES CNAME. On an SRTP leg the report is SRTCP-protected
     (RFC 3711 3.4) with a context keyed from the same master as the RTP
     direction, so an observer such as rtpengine accepts it and can export
-    media-quality QoS (to Homer, in PolyAI's setup). Inbound RTCP is also
+    media-quality QoS (to Homer, say). Inbound RTCP is also
     parsed (SR/RR/SDES/BYE) rather than only drained — used today to seed
     the LSR/DLSR a round-trip time would come from; surfacing those metrics
     into scenario variables is not wired yet. Without `-rtcp`, as in SIPp,
